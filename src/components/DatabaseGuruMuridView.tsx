@@ -249,6 +249,7 @@ export const DatabaseGuruMuridView: React.FC = () => {
 
   const [isDeleteClassModalOpen, setIsDeleteClassModalOpen] = useState(false);
   const [classToDelete, setClassToDelete] = useState('');
+  const [deleteClassError, setDeleteClassError] = useState('');
   const [isDeletingClass, setIsDeletingClass] = useState(false);
 
   // Student active borrows inspect modal
@@ -549,12 +550,14 @@ export const DatabaseGuruMuridView: React.FC = () => {
         ? classFilter
         : availableClasses[0] || '';
     setClassToDelete(defaultTarget);
+    setDeleteClassError('');
     setIsDeleteClassModalOpen(true);
   };
 
   const handleConfirmDeleteClass = async () => {
     if (!classToDelete) return;
     setIsDeletingClass(true);
+    setDeleteClassError('');
     try {
       await deleteStudentClass(classToDelete);
       if (classFilter.trim().toLowerCase() === classToDelete.trim().toLowerCase()) {
@@ -562,6 +565,10 @@ export const DatabaseGuruMuridView: React.FC = () => {
       }
       setIsDeleteClassModalOpen(false);
       setClassToDelete('');
+    } catch (err: any) {
+      setDeleteClassError(
+        `Gagal menghapus kelas dari database: ${err?.message || 'Periksa izin Firestore Anda.'}`
+      );
     } finally {
       setIsDeletingClass(false);
     }
@@ -2106,6 +2113,13 @@ export const DatabaseGuruMuridView: React.FC = () => {
                         </ul>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {deleteClassError && (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{deleteClassError}</span>
                   </div>
                 )}
 

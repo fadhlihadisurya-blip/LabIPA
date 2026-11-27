@@ -95,6 +95,64 @@
         "createdAt": { "type": "string" }
       },
       "required": ["teacherName", "classGroup", "practicumTitle", "dateNeeded", "items", "status"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Data guru pengajar dan pengguna laboratorium IPA",
+      "type": "object",
+      "properties": {
+        "nip": { "type": "string" },
+        "name": { "type": "string" },
+        "subject": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "status": { "type": "string", "enum": ["Aktif", "Cuti", "Non-Aktif"] },
+        "notes": { "type": "string" },
+        "fingerprintStatus": { "type": "string", "enum": ["belum input", "Recorded"] }
+      },
+      "required": ["name", "subject", "status"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Data murid / siswa praktikan per kelas",
+      "type": "object",
+      "properties": {
+        "nomor": { "type": "number" },
+        "nis": { "type": "string" },
+        "name": { "type": "string" },
+        "classGroup": { "type": "string" },
+        "gender": { "type": "string", "enum": ["L", "P"] },
+        "status": { "type": "string", "enum": ["Aktif", "Alumni", "Pindah"] },
+        "fingerprintStatus": { "type": "string", "enum": ["belum input", "Recorded"] }
+      },
+      "required": ["name", "nis", "classGroup", "status"]
+    },
+    "SOPItem": {
+      "title": "SOPItem",
+      "description": "Dokumen Standar Operasional Prosedur laboratorium",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "summary": { "type": "string" },
+        "steps": { "type": "array" },
+        "safetyPoints": { "type": "array" },
+        "lastUpdated": { "type": "string" }
+      },
+      "required": ["code", "title", "category", "summary"]
+    },
+    "Settings": {
+      "title": "Settings",
+      "description": "Konfigurasi sistem (daftar kelas, profil laboran, dan profil atasan)",
+      "type": "object",
+      "properties": {
+        "classes": { "type": "array" },
+        "name": { "type": "string" },
+        "nip": { "type": "string" },
+        "nipType": { "type": "string" },
+        "title": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -117,6 +175,22 @@
     "/chemical_requests/{requestId}": {
       "schema": { "$ref": "#/entities/ChemicalRequest" },
       "description": "Koleksi permohonan bahan praktikum"
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Koleksi data guru pengajar laboratorium"
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Koleksi data siswa praktikan laboratorium"
+    },
+    "/sops/{sopId}": {
+      "schema": { "$ref": "#/entities/SOPItem" },
+      "description": "Koleksi SOP laboratorium"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/Settings" },
+      "description": "Koleksi konfigurasi laboratorium dan daftar kelas"
     }
   }
 }
