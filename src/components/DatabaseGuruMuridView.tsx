@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   Users,
   GraduationCap,
@@ -20,9 +20,7 @@ import {
   Filter,
   Eye,
   ShieldCheck,
-  Building2,
   Upload,
-  FileUp,
   AlertCircle,
   Check,
   Fingerprint,
@@ -62,8 +60,8 @@ export const STUDENT_CLASS_OPTIONS = [
   '12 IPS',
 ] as const;
 
-// Robust CSV Parsing functions (supports comma and semicolon delimiters, and quoted strings)
-function parseCSVLine(line: string, delimiter: string = ','): string[] {
+// Helper parsing baris dengan pemisah koma/titik-koma (jika paste berupa CSV)
+function parseDelimitedLine(line: string, delimiter: string): string[] {
   const result: string[] = [];
   let current = '';
   let inQuotes = false;
@@ -87,18 +85,102 @@ function parseCSVLine(line: string, delimiter: string = ','): string[] {
   return result;
 }
 
-function parseCSV(text: string): string[][] {
-  let cleanText = text;
+interface ParsedExcelStudent {
+  nomor: string;
+  nis: string;
+  name: string;
+}
+
+// Parser tabel hasil copy-paste dari Excel (kolom: Nomor, NIS, Nama)
+function parseExcelStudentRows(rawText: string): ParsedExcelStudent[] {
+  let cleanText = rawText || '';
   if (cleanText.charCodeAt(0) === 0xfeff) {
     cleanText = cleanText.slice(1);
   }
-  const rawLines = cleanText.split(/\r\n|\n|\r/).filter((l) => l.trim().length > 0);
-  if (rawLines.length === 0) return [];
-  const firstLine = rawLines[0];
-  const commaCount = (firstLine.match(/,/g) || []).length;
-  const semicolonCount = (firstLine.match(/;/g) || []).length;
-  const delimiter = semicolonCount > commaCount ? ';' : ',';
-  return rawLines.map((line) => parseCSVLine(line, delimiter));
+
+  const lines = cleanText
+    .split(/\r\n|\n|\r/)
+    .map((line) => line.replace(/\u00a0/g, ' ').trimEnd())
+    .filter((line) => line.trim().length > 0);
+
+  if (lines.length === 0) return [];
+
+  const splitRow = (line: string): string[] => {
+    if (line.includes('\t')) {
+      return line.split('\t').map((cell) => cell.trim().replace(/^["']|["']$/g, ''));
+    }
+    if (line.includes(';')) {
+      return parseDelimitedLine(line, ';').map((cell) => cell.replace(/^["']|["']$/g, ''));
+    }
+    if (line.includes(',')) {
+      return parseDelimitedLine(line, ',').map((cell) => cell.replace(/^["']|["']$/g, ''));
+    }
+    return line
+      .trim()
+      .split(/\s{2,}/)
+      .map((cell) => cell.trim().replace(/^["']|["']$/g, ''));
+  };
+
+  const rows = lines.map(splitRow).filter((cols) => cols.some((c) => c.trim() !== ''));
+  if (rows.length === 0) return [];
+
+  const firstRowNormalized = rows[0].map((c) => c.toLowerCase().trim());
+  const hasHeader = firstRowNormalized.some(
+    (h) =>
+      h === 'no' ||
+      h === 'no.' ||
+      h === 'nomor' ||
+      h === '#' ||
+      h.includes('nis') ||
+      h.includes('nama')
+  );
+
+  let nomorIdx = 0;
+  let nisIdx = 1;
+  let nameIdx = 2;
+
+  if (hasHeader) {
+    firstRowNormalized.forEach((h, idx) => {
+      if (h === 'no' || h === 'no.' || h === 'nomor' || h === '#') {
+        nomorIdx = idx;
+      } else if (h.includes('nis') || h.includes('nomor induk')) {
+        nisIdx = idx;
+      } else if (h.includes('nama') || h.includes('siswa') || h.includes('murid')) {
+        nameIdx = idx;
+      }
+    });
+  }
+
+  const dataRows = hasHeader ? rows.slice(1) : rows;
+  const parsed: ParsedExcelStudent[] = [];
+
+  dataRows.forEach((cols, index) => {
+    const cleanCols = cols.map((c) => c.trim());
+    let nomor = '';
+    let nis = '';
+    let name = '';
+
+    if (cleanCols.length >= 3) {
+      nomor = cleanCols[nomorIdx] ?? '';
+      nis = cleanCols[nisIdx] ?? '';
+      name = cleanCols[nameIdx] ?? '';
+    } else if (cleanCols.length === 2) {
+      // Fallback bila pengguna menyalin 2 kolom (NIS, Nama)
+      nomor = String(index + 1);
+      nis = cleanCols[0] ?? '';
+      name = cleanCols[1] ?? '';
+    }
+
+    if (!name) return;
+
+    parsed.push({
+      nomor: nomor || String(parsed.length + 1),
+      nis: nis || '-',
+      name,
+    });
+  });
+
+  return parsed;
 }
 
 export const DatabaseGuruMuridView: React.FC = () => {
@@ -109,11 +191,30 @@ export const DatabaseGuruMuridView: React.FC = () => {
     deleteTeacher,
     students,
     addStudent,
+    addStudentsBatch,
     updateStudent,
     deleteStudent,
+    studentClasses,
+    addStudentClass,
+    renameStudentClass,
+    deleteStudentClass,
     borrows,
     visits,
   } = useLab();
+
+  // Combined ordered list of classes from persistent settings + any unique classes found in student records
+  const availableClasses = useMemo(() => {
+    const result: string[] = [...studentClasses];
+    const seenLower = new Set(studentClasses.map((c) => c.trim().toLowerCase()));
+    students.forEach((s) => {
+      const cls = (s.classGroup || '').trim();
+      if (cls && !seenLower.has(cls.toLowerCase())) {
+        seenLower.add(cls.toLowerCase());
+        result.push(cls);
+      }
+    });
+    return result;
+  }, [studentClasses, students]);
 
   const [activeTab, setActiveTab] = useState<'guru' | 'murid'>('guru');
 
@@ -126,7 +227,6 @@ export const DatabaseGuruMuridView: React.FC = () => {
   const [studentSearch, setStudentSearch] = useState('');
   const [classFilter, setClassFilter] = useState<string>('all');
   const [studentBorrowFilter, setStudentBorrowFilter] = useState<string>('all');
-  const [studentRoomFilter, setStudentRoomFilter] = useState<string>('all');
 
   // Modal States
   const [isTeacherModalOpen, setIsTeacherModalOpen] = useState(false);
@@ -135,34 +235,32 @@ export const DatabaseGuruMuridView: React.FC = () => {
   const [isStudentModalOpen, setIsStudentModalOpen] = useState(false);
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
 
+  // Class management modal states
+  const [isAddClassModalOpen, setIsAddClassModalOpen] = useState(false);
+  const [newClassName, setNewClassName] = useState('');
+  const [addClassError, setAddClassError] = useState('');
+  const [isAddingClass, setIsAddingClass] = useState(false);
+
+  const [isEditClassModalOpen, setIsEditClassModalOpen] = useState(false);
+  const [classToEdit, setClassToEdit] = useState('');
+  const [editedClassName, setEditedClassName] = useState('');
+  const [editClassError, setEditClassError] = useState('');
+  const [isEditingClass, setIsEditingClass] = useState(false);
+
+  const [isDeleteClassModalOpen, setIsDeleteClassModalOpen] = useState(false);
+  const [classToDelete, setClassToDelete] = useState('');
+  const [isDeletingClass, setIsDeletingClass] = useState(false);
+
   // Student active borrows inspect modal
   const [inspectStudentBorrows, setInspectStudentBorrows] = useState<{
     student: Student;
     activeBorrows: BorrowRecord[];
   } | null>(null);
 
-  // Student room loan inspect modal
-  const [inspectStudentRoom, setInspectStudentRoom] = useState<{
-    student: Student;
-    roomDetail: string;
-  } | null>(null);
-
-  // CSV Import States
+  // Import Murid (Copy-Paste Excel) States
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
-  const [importTarget, setImportTarget] = useState<'guru' | 'murid'>('guru');
-  const [importFileName, setImportFileName] = useState('');
-  const [parsedTeachers, setParsedTeachers] = useState<
-    Array<{ name: string; subject: string; notes?: string }>
-  >([]);
-  const [parsedStudents, setParsedStudents] = useState<
-    Array<{
-      name: string;
-      nis: string;
-      classGroup: string;
-      gender: 'L' | 'P';
-      status: 'Aktif' | 'Alumni' | 'Pindah';
-    }>
-  >([]);
+  const [excelPasteText, setExcelPasteText] = useState('');
+  const [parsedExcelStudents, setParsedExcelStudents] = useState<ParsedExcelStudent[]>([]);
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState('');
   const [importSuccessMessage, setImportSuccessMessage] = useState('');
@@ -176,14 +274,12 @@ export const DatabaseGuruMuridView: React.FC = () => {
   const [teacherStatus, setTeacherStatus] = useState<Teacher['status']>('Aktif');
   const [teacherNotes, setTeacherNotes] = useState('');
 
-  // Form states for Student (NISN, no HP, and Catatan removed per requirement)
+  // Form states for Student
   const [studentName, setStudentName] = useState('');
   const [studentNis, setStudentNis] = useState('');
   const [studentClass, setStudentClass] = useState<string>(STUDENT_CLASS_OPTIONS[0]);
-  const [studentGender, setStudentGender] = useState<'L' | 'P'>('L');
+  const [studentNomor, setStudentNomor] = useState('');
   const [studentStatus, setStudentStatus] = useState<Student['status']>('Aktif');
-  const [studentRoomLoanStatus, setStudentRoomLoanStatus] = useState<'Bebas' | 'Sedang Pinjam'>('Bebas');
-  const [studentRoomLoanDetail, setStudentRoomLoanDetail] = useState('');
 
   // Helper for student active borrows
   const getStudentActiveBorrows = (studentNameStr: string) => {
@@ -203,38 +299,7 @@ export const DatabaseGuruMuridView: React.FC = () => {
     );
   };
 
-  // Helper for student room loan status
-  const getStudentRoomLoan = (student: Student) => {
-    if (student.roomLoanStatus === 'Sedang Pinjam') {
-      return {
-        isBorrowing: true,
-        detail: student.roomLoanDetail || 'Ruang Lab IPA',
-      };
-    }
-    if (student.roomLoanStatus === 'Bebas') {
-      return {
-        isBorrowing: false,
-        detail: '',
-      };
-    }
-    // Fallback: check if student's class matches an approved lab visit
-    const activeVisit = visits.find(
-      (v) =>
-        v.status === 'Disetujui' &&
-        (v.classGroup.toLowerCase().includes(student.classGroup.toLowerCase()) ||
-          student.classGroup.toLowerCase().includes(v.classGroup.toLowerCase()))
-    );
-    if (activeVisit) {
-      return {
-        isBorrowing: true,
-        detail: `${activeVisit.labType} (${activeVisit.practicumTitle || activeVisit.sessionTime})`,
-      };
-    }
-    return {
-      isBorrowing: false,
-      detail: '',
-    };
-  };
+
 
   // Helper for teacher visits count
   const getTeacherVisitsCount = (tName: string) => {
@@ -255,43 +320,47 @@ export const DatabaseGuruMuridView: React.FC = () => {
     return matchesSearch && matchesSubject && matchesStatus;
   });
 
-  // Filtered students
-  const filteredStudents = students.filter((s) => {
-    const matchesSearch =
-      s.name.toLowerCase().includes(studentSearch.toLowerCase()) ||
-      s.nis.toLowerCase().includes(studentSearch.toLowerCase()) ||
-      (s.nisn ? s.nisn.toLowerCase().includes(studentSearch.toLowerCase()) : false) ||
-      s.classGroup.toLowerCase().includes(studentSearch.toLowerCase());
+  // Filtered & sorted students
+  const filteredStudents = students
+    .filter((s) => {
+      const matchesSearch =
+        s.name.toLowerCase().includes(studentSearch.toLowerCase()) ||
+        s.nis.toLowerCase().includes(studentSearch.toLowerCase()) ||
+        (s.nisn ? s.nisn.toLowerCase().includes(studentSearch.toLowerCase()) : false) ||
+        s.classGroup.toLowerCase().includes(studentSearch.toLowerCase());
 
-    const matchesClass =
-      classFilter === 'all'
-        ? true
-        : classFilter === 'X' || classFilter === '10'
-        ? (s.classGroup.startsWith('10') || (s.classGroup.startsWith('X') && !s.classGroup.startsWith('XI') && !s.classGroup.startsWith('XII')))
-        : classFilter === 'XI' || classFilter === '11'
-        ? (s.classGroup.startsWith('11') || s.classGroup.startsWith('XI'))
-        : classFilter === 'XII' || classFilter === '12'
-        ? (s.classGroup.startsWith('12') || s.classGroup.startsWith('XII'))
-        : s.classGroup === classFilter;
+      const matchesClass =
+        classFilter === 'all'
+          ? true
+          : s.classGroup.trim().toLowerCase() === classFilter.trim().toLowerCase();
 
-    const activeBorrows = getStudentActiveBorrows(s.name);
-    const matchesBorrow =
-      studentBorrowFilter === 'all'
-        ? true
-        : studentBorrowFilter === 'borrowing'
-        ? activeBorrows.length > 0
-        : activeBorrows.length === 0;
+      const activeBorrows = getStudentActiveBorrows(s.name);
+      const matchesBorrow =
+        studentBorrowFilter === 'all'
+          ? true
+          : studentBorrowFilter === 'borrowing'
+          ? activeBorrows.length > 0
+          : activeBorrows.length === 0;
 
-    const roomLoan = getStudentRoomLoan(s);
-    const matchesRoom =
-      studentRoomFilter === 'all'
-        ? true
-        : studentRoomFilter === 'borrowing'
-        ? roomLoan.isBorrowing
-        : !roomLoan.isBorrowing;
-
-    return matchesSearch && matchesClass && matchesBorrow && matchesRoom;
-  });
+      return matchesSearch && matchesClass && matchesBorrow;
+    })
+    .sort((a, b) => {
+      if (classFilter === 'all') {
+        return a.name.trim().localeCompare(b.name.trim(), 'id', { sensitivity: 'base' });
+      }
+      const hasNumA = typeof a.nomor === 'number' && !isNaN(a.nomor);
+      const hasNumB = typeof b.nomor === 'number' && !isNaN(b.nomor);
+      if (hasNumA && hasNumB) {
+        if ((a.nomor as number) !== (b.nomor as number)) {
+          return (a.nomor as number) - (b.nomor as number);
+        }
+      } else if (hasNumA) {
+        return -1;
+      } else if (hasNumB) {
+        return 1;
+      }
+      return a.name.trim().localeCompare(b.name.trim(), 'id', { sensitivity: 'base' });
+    });
 
   // Open Teacher Modal
   const openAddTeacherModal = () => {
@@ -353,16 +422,27 @@ export const DatabaseGuruMuridView: React.FC = () => {
     setIsTeacherModalOpen(false);
   };
 
+  const getNextClassNomor = (targetClass: string) => {
+    const classStudents = students.filter(
+      (s) => s.classGroup.trim().toLowerCase() === targetClass.trim().toLowerCase()
+    );
+    const maxNo = classStudents.reduce(
+      (max, s) => (typeof s.nomor === 'number' && s.nomor > max ? s.nomor : max),
+      0
+    );
+    return maxNo > 0 ? maxNo + 1 : classStudents.length + 1;
+  };
+
   // Open Student Modal
   const openAddStudentModal = () => {
+    const targetCls =
+      classFilter !== 'all' ? classFilter : availableClasses[0] || STUDENT_CLASS_OPTIONS[0];
     setEditingStudent(null);
     setStudentName('');
     setStudentNis('');
-    setStudentClass(STUDENT_CLASS_OPTIONS[0]);
-    setStudentGender('L');
+    setStudentClass(targetCls);
+    setStudentNomor(String(getNextClassNomor(targetCls)));
     setStudentStatus('Aktif');
-    setStudentRoomLoanStatus('Bebas');
-    setStudentRoomLoanDetail('');
     setIsStudentModalOpen(true);
   };
 
@@ -370,12 +450,121 @@ export const DatabaseGuruMuridView: React.FC = () => {
     setEditingStudent(student);
     setStudentName(student.name);
     setStudentNis(student.nis);
-    setStudentClass(student.classGroup || STUDENT_CLASS_OPTIONS[0]);
-    setStudentGender(student.gender);
+    setStudentClass(student.classGroup || availableClasses[0] || STUDENT_CLASS_OPTIONS[0]);
+    setStudentNomor(student.nomor !== undefined ? String(student.nomor) : '');
     setStudentStatus(student.status);
-    setStudentRoomLoanStatus(student.roomLoanStatus || 'Bebas');
-    setStudentRoomLoanDetail(student.roomLoanDetail || '');
     setIsStudentModalOpen(true);
+  };
+
+  // Class Management Handlers
+  const openAddClassModal = () => {
+    setNewClassName('');
+    setAddClassError('');
+    setIsAddClassModalOpen(true);
+  };
+
+  const handleAddClassSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newClassName.trim();
+    if (!trimmed) {
+      setAddClassError('Nama kelas tidak boleh kosong.');
+      return;
+    }
+    const exists = availableClasses.some(
+      (c) => c.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (exists) {
+      setAddClassError(`Kelas "${trimmed}" sudah ada dalam daftar.`);
+      return;
+    }
+
+    setIsAddingClass(true);
+    try {
+      const ok = await addStudentClass(trimmed);
+      if (ok) {
+        setClassFilter(trimmed);
+        setIsAddClassModalOpen(false);
+        setNewClassName('');
+      } else {
+        setAddClassError('Gagal menambahkan kelas. Pastikan nama kelas belum terdaftar.');
+      }
+    } finally {
+      setIsAddingClass(false);
+    }
+  };
+
+  const openEditClassModal = () => {
+    const defaultTarget =
+      classFilter !== 'all' ? classFilter : availableClasses[0] || '';
+    setClassToEdit(defaultTarget);
+    setEditedClassName(defaultTarget);
+    setEditClassError('');
+    setIsEditClassModalOpen(true);
+  };
+
+  const handleEditClassSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = editedClassName.trim();
+    if (!classToEdit) return;
+    if (!trimmed) {
+      setEditClassError('Nama kelas baru tidak boleh kosong.');
+      return;
+    }
+    const oldLower = classToEdit.trim().toLowerCase();
+    const newLower = trimmed.toLowerCase();
+    const duplicateOther = availableClasses.some(
+      (c) => c.trim().toLowerCase() === newLower && c.trim().toLowerCase() !== oldLower
+    );
+    if (duplicateOther) {
+      setEditClassError(`Kelas "${trimmed}" sudah ada dalam daftar.`);
+      return;
+    }
+
+    if (classToEdit.trim() === trimmed) {
+      setIsEditClassModalOpen(false);
+      return;
+    }
+
+    setIsEditingClass(true);
+    try {
+      const ok = await renameStudentClass(classToEdit, trimmed);
+      if (ok) {
+        if (classFilter.trim().toLowerCase() === oldLower) {
+          setClassFilter(trimmed);
+        }
+        setIsEditClassModalOpen(false);
+        setClassToEdit('');
+        setEditedClassName('');
+      } else {
+        setEditClassError('Gagal mengubah nama kelas. Periksa nama kelas yang dimasukkan.');
+      }
+    } finally {
+      setIsEditingClass(false);
+    }
+  };
+
+  const openDeleteClassModal = () => {
+    const defaultTarget =
+      classFilter !== 'all'
+        ? classFilter
+        : availableClasses[0] || '';
+    setClassToDelete(defaultTarget);
+    setIsDeleteClassModalOpen(true);
+  };
+
+  const handleConfirmDeleteClass = async () => {
+    if (!classToDelete) return;
+    setIsDeletingClass(true);
+    try {
+      await deleteStudentClass(classToDelete);
+      if (classFilter.trim().toLowerCase() === classToDelete.trim().toLowerCase()) {
+        setClassFilter('all');
+      }
+      setIsDeleteClassModalOpen(false);
+      setClassToDelete('');
+    } finally {
+      setIsDeletingClass(false);
+    }
   };
 
   const handleStudentSubmit = async (e: React.FormEvent) => {
@@ -386,26 +575,36 @@ export const DatabaseGuruMuridView: React.FC = () => {
     }
 
     const finalNis = studentNis.trim() || `${Math.floor(212210000 + Math.random() * 90000)}`;
+    const parsedNomor = parseInt(studentNomor.trim(), 10);
+    const resolvedNomor =
+      !isNaN(parsedNomor) && parsedNomor > 0
+        ? parsedNomor
+        : editingStudent
+        ? editingStudent.nomor
+        : getNextClassNomor(studentClass.trim());
 
     if (editingStudent) {
       await updateStudent(editingStudent.id, {
         name: studentName.trim(),
         nis: finalNis,
         classGroup: studentClass.trim(),
-        gender: studentGender,
+        nomor: resolvedNomor,
+        gender: editingStudent.gender || 'L',
         status: studentStatus,
-        roomLoanStatus: studentRoomLoanStatus,
-        roomLoanDetail: studentRoomLoanStatus === 'Sedang Pinjam' ? studentRoomLoanDetail.trim() : '',
+        roomLoanStatus: editingStudent.roomLoanStatus || 'Bebas',
+        roomLoanDetail: editingStudent.roomLoanDetail || '',
       });
     } else {
       await addStudent({
         name: studentName.trim(),
         nis: finalNis,
         classGroup: studentClass.trim(),
-        gender: studentGender,
+        nomor: resolvedNomor,
+        gender: 'L',
         status: studentStatus,
-        roomLoanStatus: studentRoomLoanStatus,
-        roomLoanDetail: studentRoomLoanStatus === 'Sedang Pinjam' ? studentRoomLoanDetail.trim() : '',
+        roomLoanStatus: 'Bebas',
+        roomLoanDetail: '',
+        fingerprintStatus: 'belum input',
       });
     }
     setIsStudentModalOpen(false);
@@ -461,301 +660,84 @@ export const DatabaseGuruMuridView: React.FC = () => {
     document.body.removeChild(link);
   };
 
-  // Download sample CSV templates for Guru & Murid
-  const downloadTeacherTemplateCSV = () => {
-    const csvContent =
-      '\uFEFF' +
-      [
-        'Nama Lengkap,Mata Pelajaran,Catatan Tambahan',
-        '"Ustadzah Maryam, S.Pd",Kimia,"Koordinator Praktikum Kimia"',
-        '"Ustadz Fatih Pratama, S.Si",Fisika,"Pembina OSN Fisika"',
-        '"Ustadzah Nur Halimah, S.Pd",Biologi,"Pengampu Biologi Kelas 10 & 11"',
-        '"Ustadz Rahmat Hidayat, S.Kom",Informatika,"Pembina Lab Komputer"',
-        '"Ustadz Abdullah, Lc",PAI,"Guru Pendidikan Agama Islam"',
-      ].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', 'Template_Import_Guru.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const canImportStudents = activeTab === 'murid' && classFilter !== 'all';
+
+  const openImportStudentsModal = () => {
+    if (!canImportStudents) return;
+    setExcelPasteText('');
+    setParsedExcelStudents([]);
+    setImportError('');
+    setImportSuccessMessage('');
+    setIsImportModalOpen(true);
   };
 
-  const downloadStudentTemplateCSV = () => {
-    const csvContent =
-      '\uFEFF' +
-      [
-        'Nama Siswa,NIS,Kelas,Jenis Kelamin,Status Siswa',
-        '"Ahmad Fauzi","212210001","10 Abu Bakar","L","Aktif"',
-        '"Fatimah Azzahra","212210002","10 Umar","P","Aktif"',
-        '"Muhammad Zaki","212210003","11 MIPA 1","L","Aktif"',
-        '"Nurul Izzah","212210004","11 MIPA 2","P","Aktif"',
-        '"Raihan Pratama","212210005","12 MIPA 1","L","Aktif"',
-        '"Siti Aisyah","212210006","12 IPS","P","Aktif"',
-      ].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', 'Template_Import_Murid.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-
-  // Parse uploaded CSV file
-  const handleCSVFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImportFileName(file.name);
+  const handleExcelPasteChange = (value: string) => {
+    setExcelPasteText(value);
     setImportError('');
     setImportSuccessMessage('');
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const text = evt.target?.result as string;
-        if (!text) {
-          setImportError('File CSV kosong.');
-          return;
-        }
+    if (!value.trim()) {
+      setParsedExcelStudents([]);
+      return;
+    }
 
-        const rows = parseCSV(text);
-        if (rows.length === 0) {
-          setImportError('File CSV tidak memiliki baris data.');
-          return;
-        }
-
-        if (importTarget === 'guru') {
-          // Detect headers
-          const headerRow = rows[0].map((h) => h.toLowerCase().trim());
-          const hasHeader = headerRow.some(
-            (h) =>
-              h.includes('nama') ||
-              h.includes('guru') ||
-              h.includes('mapel') ||
-              h.includes('pelajaran') ||
-              h.includes('subject')
-          );
-
-          let nameIdx = 0;
-          let subjectIdx = 1;
-          let notesIdx = 2;
-
-          if (hasHeader) {
-            headerRow.forEach((h, idx) => {
-              if (h.includes('nama') || h.includes('guru')) nameIdx = idx;
-              else if (
-                h.includes('mapel') ||
-                h.includes('pelajaran') ||
-                h.includes('subject')
-              )
-                subjectIdx = idx;
-              else if (
-                h.includes('catatan') ||
-                h.includes('note') ||
-                h.includes('keterangan')
-              )
-                notesIdx = idx;
-            });
-          }
-
-          const dataRows = hasHeader ? rows.slice(1) : rows;
-          const parsed: Array<{ name: string; subject: string; notes?: string }> = [];
-
-          for (const row of dataRows) {
-            if (!row || row.length === 0) continue;
-            const name = (row[nameIdx] || '').trim().replace(/^["']|["']$/g, '');
-            if (!name) continue;
-
-            let subject = (row[subjectIdx] || '').trim().replace(/^["']|["']$/g, '');
-            const matchedSubject = TEACHER_SUBJECT_OPTIONS.find(
-              (s) => s.toLowerCase() === subject.toLowerCase()
-            );
-            if (matchedSubject) {
-              subject = matchedSubject;
-            } else if (!subject) {
-              subject = 'Kimia';
-            }
-
-            const notes =
-              notesIdx < row.length
-                ? (row[notesIdx] || '').trim().replace(/^["']|["']$/g, '')
-                : undefined;
-
-            parsed.push({
-              name,
-              subject,
-              notes: notes || undefined,
-            });
-          }
-
-          if (parsed.length === 0) {
-            setImportError('Tidak ada data guru valid yang ditemukan dalam file CSV.');
-          }
-          setParsedTeachers(parsed);
-        } else {
-          // Target Murid
-          const headerRow = rows[0].map((h) => h.toLowerCase().trim());
-          const hasHeader = headerRow.some(
-            (h) =>
-              h.includes('nama') ||
-              h.includes('siswa') ||
-              h.includes('murid') ||
-              h.includes('nis') ||
-              h.includes('kelas') ||
-              h.includes('rombel')
-          );
-
-          let nameIdx = 0;
-          let nisIdx = 1;
-          let classIdx = 2;
-          let genderIdx = 3;
-          let statusIdx = 4;
-
-          if (hasHeader) {
-            headerRow.forEach((h, idx) => {
-              if (h === 'nama siswa' || h === 'nama' || h === 'siswa' || h === 'murid') {
-                nameIdx = idx;
-              } else if (h === 'nis' || h === 'nomor induk' || h === 'nisn') {
-                nisIdx = idx;
-              } else if (h === 'kelas' || h === 'rombel' || h === 'class') {
-                classIdx = idx;
-              } else if (h === 'jenis kelamin' || h === 'kelamin' || h === 'gender' || h === 'jk') {
-                genderIdx = idx;
-              } else if (h === 'status siswa' || h === 'status') {
-                statusIdx = idx;
-              }
-            });
-          }
-
-          const dataRows = hasHeader ? rows.slice(1) : rows;
-          const parsed: Array<{
-            name: string;
-            nis: string;
-            classGroup: string;
-            gender: 'L' | 'P';
-            status: 'Aktif' | 'Alumni' | 'Pindah';
-          }> = [];
-
-          for (const row of dataRows) {
-            if (!row || row.length === 0) continue;
-            const name = (row[nameIdx] || '').trim().replace(/^["']|["']$/g, '');
-            if (!name) continue;
-
-            const nis = (row[nisIdx] || '').trim().replace(/^["']|["']$/g, '') || `21221${Math.floor(1000 + Math.random() * 9000)}`;
-
-            let classGroup = (row[classIdx] || '').trim().replace(/^["']|["']$/g, '');
-            const matchedClass = STUDENT_CLASS_OPTIONS.find(
-              (c) => c.toLowerCase() === classGroup.toLowerCase()
-            );
-            if (matchedClass) {
-              classGroup = matchedClass;
-            } else if (!classGroup) {
-              classGroup = '10 Abu Bakar';
-            }
-
-            const rawGender = (row[genderIdx] || '').trim().toUpperCase();
-            const gender: 'L' | 'P' =
-              rawGender.startsWith('P') ||
-              rawGender.includes('WANITA') ||
-              rawGender.includes('PEREMPUAN')
-                ? 'P'
-                : 'L';
-
-            const rawStatus = (row[statusIdx] || '').trim().toLowerCase();
-            const status: 'Aktif' | 'Alumni' | 'Pindah' =
-              rawStatus.includes('alumni') ? 'Alumni' : rawStatus.includes('pindah') ? 'Pindah' : 'Aktif';
-
-            parsed.push({
-              name,
-              nis,
-              classGroup,
-              gender,
-              status,
-            });
-          }
-
-          if (parsed.length === 0) {
-            setImportError('Tidak ada data murid valid yang ditemukan dalam file CSV.');
-          }
-          setParsedStudents(parsed);
-        }
-      } catch (err: any) {
-        setImportError(`Gagal membaca file CSV: ${err?.message || err}`);
-      }
-    };
-    reader.readAsText(file, 'UTF-8');
+    const parsed = parseExcelStudentRows(value);
+    setParsedExcelStudents(parsed);
+    if (parsed.length === 0) {
+      setImportError(
+        'Format data belum terbaca. Pastikan Anda menyalin tabel dari Excel dengan urutan kolom: Nomor, NIS, Nama.'
+      );
+    }
   };
 
-  // Execute import into Firestore
+  // Execute batch import of students into the selected classFilter
   const handleExecuteImport = async () => {
+    if (classFilter === 'all') {
+      setImportError('Pilih kelas terlebih dahulu pada Filter Kelas (bukan Semua Kelas).');
+      return;
+    }
+    if (parsedExcelStudents.length === 0) {
+      setImportError('Tidak ada data murid valid yang siap diimpor.');
+      return;
+    }
+
     setIsImporting(true);
     setImportError('');
     setImportSuccessMessage('');
     try {
-      if (importTarget === 'guru') {
-        if (parsedTeachers.length === 0) {
-          setImportError('Tidak ada data guru yang siap diimpor.');
-          setIsImporting(false);
-          return;
-        }
-
-        let count = 0;
-        for (const t of parsedTeachers) {
-          const generatedNip = `199${Math.floor(
-            10000000000000 + Math.random() * 90000000000000
-          )}`;
-          await addTeacher({
-            name: t.name,
-            nip: generatedNip,
-            subject: t.subject as TeacherSubject,
-            email: `${generatedNip}@assyifa.sch.id`,
-            phone: '0812-XXXX-XXXX',
-            status: 'Aktif',
-            notes: t.notes || '',
-            totalVisits: 0,
-            totalBorrow: 0,
-          });
-          count++;
-        }
-        setImportSuccessMessage(`Sukses mengimpor ${count} data Guru ke database!`);
-        setParsedTeachers([]);
-        setImportFileName('');
-        setTimeout(() => {
-          setIsImportModalOpen(false);
-          setImportSuccessMessage('');
-        }, 1500);
-      } else {
-        if (parsedStudents.length === 0) {
-          setImportError('Tidak ada data murid yang siap diimpor.');
-          setIsImporting(false);
-          return;
-        }
-
-        let count = 0;
-        for (const s of parsedStudents) {
-          await addStudent({
-            name: s.name,
-            nis: s.nis,
-            classGroup: s.classGroup,
-            gender: s.gender,
-            status: s.status,
-            roomLoanStatus: 'Bebas',
-            roomLoanDetail: '',
-          });
-          count++;
-        }
-        setImportSuccessMessage(`Sukses mengimpor ${count} data Murid ke database!`);
-        setParsedStudents([]);
-        setImportFileName('');
-        setTimeout(() => {
-          setIsImportModalOpen(false);
-          setImportSuccessMessage('');
-        }, 1500);
+      if (
+        !studentClasses.some(
+          (c) => c.trim().toLowerCase() === classFilter.trim().toLowerCase()
+        )
+      ) {
+        await addStudentClass(classFilter);
       }
+
+      const payload: Omit<Student, 'id'>[] = parsedExcelStudents.map((s, idx) => {
+        const parsedNo = parseInt(String(s.nomor).replace(/[^\d]/g, ''), 10);
+        return {
+          nomor: !isNaN(parsedNo) && parsedNo > 0 ? parsedNo : idx + 1,
+          name: s.name,
+          nis: s.nis,
+          classGroup: classFilter,
+          gender: 'L',
+          status: 'Aktif',
+          roomLoanStatus: 'Bebas',
+          roomLoanDetail: '',
+          fingerprintStatus: 'belum input',
+        };
+      });
+
+      const count = await addStudentsBatch(payload);
+      setImportSuccessMessage(
+        `Sukses mengimpor ${count} data murid ke kelas ${classFilter}!`
+      );
+      setExcelPasteText('');
+      setParsedExcelStudents([]);
+      setTimeout(() => {
+        setIsImportModalOpen(false);
+        setImportSuccessMessage('');
+      }, 1400);
     } catch (err: any) {
       setImportError(`Gagal menyimpan ke database: ${err?.message || err}`);
     } finally {
@@ -817,19 +799,23 @@ export const DatabaseGuruMuridView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => {
-              setImportTarget(activeTab);
-              setImportFileName('');
-              setParsedTeachers([]);
-              setParsedStudents([]);
-              setImportError('');
-              setImportSuccessMessage('');
-              setIsImportModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-xl hover:bg-blue-100 shadow-2xs transition-all cursor-pointer"
+            disabled={!canImportStudents}
+            onClick={openImportStudentsModal}
+            title={
+              activeTab !== 'murid'
+                ? 'Buka tab Data Murid / Siswa dan pilih satu kelas untuk mengaktifkan Import Murid'
+                : classFilter === 'all'
+                ? 'Pilih kelas terlebih dahulu pada Filter Kelas (bukan Semua Kelas)'
+                : `Import data murid dari Excel ke kelas ${classFilter}`
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded-xl shadow-2xs transition-all ${
+              canImportStudents
+                ? 'text-blue-700 bg-blue-50 border-blue-200 hover:bg-blue-100 cursor-pointer'
+                : 'text-slate-400 bg-slate-100 border-slate-200 cursor-not-allowed opacity-75'
+            }`}
           >
-            <Upload className="w-3.5 h-3.5 text-blue-600" />
-            <span>Import CSV</span>
+            <Upload className={`w-3.5 h-3.5 ${canImportStudents ? 'text-blue-600' : 'text-slate-400'}`} />
+            <span>Import Murid</span>
           </button>
           <button
             type="button"
@@ -1109,7 +1095,7 @@ export const DatabaseGuruMuridView: React.FC = () => {
       {activeTab === 'murid' && (
         <div className="space-y-4">
           {/* Filter Bar */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
@@ -1131,43 +1117,81 @@ export const DatabaseGuruMuridView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-slate-500 font-medium">
+                <Filter className="w-3.5 h-3.5" />
+                <span>Kelas:</span>
+              </div>
               <select
                 value={classFilter}
                 onChange={(e) => setClassFilter(e.target.value)}
-                className="px-3 py-1.5 border border-slate-300 rounded-lg text-slate-700 bg-white font-medium focus:outline-hidden focus:ring-2 focus:ring-blue-500 shadow-2xs cursor-pointer"
+                aria-label="Filter Kelas"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-slate-700 bg-white font-semibold focus:outline-hidden focus:ring-2 focus:ring-blue-500 shadow-2xs cursor-pointer"
               >
                 <option value="all">Semua Kelas ({students.length})</option>
-                {STUDENT_CLASS_OPTIONS.map((c) => {
-                  const count = students.filter((s) => s.classGroup === c).length;
+                {availableClasses.map((c) => {
+                  const count = students.filter(
+                    (s) => s.classGroup.trim().toLowerCase() === c.trim().toLowerCase()
+                  ).length;
                   return (
                     <option key={c} value={c}>
-                      {c} {count > 0 ? `(${count})` : ''}
+                      {c} ({count} siswa)
                     </option>
                   );
                 })}
               </select>
 
+              <button
+                type="button"
+                onClick={openAddClassModal}
+                className="p-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition-colors cursor-pointer shadow-2xs"
+                title="Tambah Kelas"
+                aria-label="Tambah Kelas"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={openEditClassModal}
+                disabled={availableClasses.length === 0}
+                className="p-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed text-blue-700 transition-colors cursor-pointer shadow-2xs"
+                title="Edit Kelas"
+                aria-label="Edit Kelas"
+              >
+                <Edit3 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={openDeleteClassModal}
+                disabled={availableClasses.length === 0}
+                className="p-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed text-red-700 transition-colors cursor-pointer shadow-2xs"
+                title="Hapus Kelas"
+                aria-label="Hapus Kelas"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+
               <select
                 value={studentBorrowFilter}
                 onChange={(e) => setStudentBorrowFilter(e.target.value)}
-                className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-700 bg-white font-medium ml-1 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-700 bg-white font-medium focus:outline-hidden focus:ring-2 focus:ring-blue-500"
               >
                 <option value="all">Semua Status Alat</option>
                 <option value="borrowing">Sedang Pinjam Alat</option>
                 <option value="free">Bebas Pinjam Alat</option>
               </select>
-
-              <select
-                value={studentRoomFilter}
-                onChange={(e) => setStudentRoomFilter(e.target.value)}
-                className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-700 bg-white font-medium focus:outline-hidden focus:ring-2 focus:ring-blue-500"
-              >
-                <option value="all">Semua Status Ruangan</option>
-                <option value="borrowing">Sedang Pinjam Ruangan</option>
-                <option value="free">Bebas Pinjam Ruangan</option>
-              </select>
             </div>
           </div>
+
+          {classFilter === 'all' && (
+            <div className="px-4 py-2 bg-amber-50/80 border border-amber-200/80 rounded-xl text-[11px] text-amber-800 flex items-center gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>
+                Pilih salah satu <strong>Kelas</strong> pada filter di atas (bukan <em>Semua Kelas</em>) untuk mengaktifkan tombol <strong>Import Murid</strong> dari tabel Excel.
+              </span>
+            </div>
+          )}
 
           {/* Student Table View */}
           {filteredStudents.length === 0 ? (
@@ -1184,30 +1208,30 @@ export const DatabaseGuruMuridView: React.FC = () => {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50/90 border-b border-slate-200 text-slate-700 uppercase text-[11px] tracking-wider font-bold">
                     <tr>
+                      <th className="px-4 py-3.5 w-14 text-center">No</th>
                       <th className="px-5 py-3.5">Nama Siswa</th>
                       <th className="px-5 py-3.5">Kelas</th>
-                      <th className="px-5 py-3.5">Gender</th>
                       <th className="px-5 py-3.5">Status Pinjaman Alat</th>
                       <th className="px-5 py-3.5">Biometrik Fingerprint</th>
                       <th className="px-5 py-3.5 text-right">Aksi</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-slate-700">
-                    {filteredStudents.map((student) => {
+                    {filteredStudents.map((student, idx) => {
                       const activeBorrows = getStudentActiveBorrows(student.name);
-                      const roomLoan = getStudentRoomLoan(student);
+                      const displayNo =
+                        classFilter !== 'all' ? (student.nomor ?? idx + 1) : idx + 1;
                       return (
                         <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
+                          {/* No */}
+                          <td className="px-4 py-3.5 text-center font-mono font-semibold text-slate-500">
+                            {displayNo}
+                          </td>
+
                           {/* Nama Siswa */}
                           <td className="px-5 py-3.5 font-semibold text-slate-900">
                             <div className="flex items-center gap-3">
-                              <div
-                                className={`w-8 h-8 rounded-lg ${
-                                  student.gender === 'L'
-                                    ? 'bg-blue-100 text-blue-700'
-                                    : 'bg-pink-100 text-pink-700'
-                                } font-bold flex items-center justify-center shrink-0 text-xs shadow-2xs`}
-                              >
+                              <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 font-bold flex items-center justify-center shrink-0 text-xs shadow-2xs">
                                 {student.name.charAt(0)}
                               </div>
                               <div className="min-w-0">
@@ -1225,24 +1249,6 @@ export const DatabaseGuruMuridView: React.FC = () => {
                           <td className="px-5 py-3.5">
                             <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold">
                               {student.classGroup}
-                            </span>
-                          </td>
-
-                          {/* Gender */}
-                          <td className="px-5 py-3.5">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold font-mono ${
-                                student.gender === 'L'
-                                  ? 'bg-blue-50 text-blue-700 border border-blue-100'
-                                  : 'bg-pink-50 text-pink-700 border border-pink-100'
-                              }`}
-                            >
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${
-                                  student.gender === 'L' ? 'bg-blue-500' : 'bg-pink-500'
-                                }`}
-                              ></span>
-                              {student.gender}
                             </span>
                           </td>
 
@@ -1494,13 +1500,13 @@ export const DatabaseGuruMuridView: React.FC = () => {
                     onChange={(e) => setStudentClass(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 bg-white font-semibold text-slate-800"
                   >
-                    {STUDENT_CLASS_OPTIONS.map((cls) => (
+                    {availableClasses.map((cls) => (
                       <option key={cls} value={cls}>
                         {cls}
                       </option>
                     ))}
-                    {editingStudent && !STUDENT_CLASS_OPTIONS.includes(studentClass as any) && (
-                      <option value={studentClass}>{studentClass} (Lainnya)</option>
+                    {studentClass && !availableClasses.some((c) => c.trim().toLowerCase() === studentClass.trim().toLowerCase()) && (
+                      <option value={studentClass}>{studentClass}</option>
                     )}
                   </select>
                 </div>
@@ -1509,16 +1515,16 @@ export const DatabaseGuruMuridView: React.FC = () => {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Jenis Kelamin
+                    Nomor Urut di Kelas
                   </label>
-                  <select
-                    value={studentGender}
-                    onChange={(e) => setStudentGender(e.target.value as 'L' | 'P')}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 bg-white"
-                  >
-                    <option value="L">Laki-laki (Ikhwan)</option>
-                    <option value="P">Perempuan (Akhwat)</option>
-                  </select>
+                  <input
+                    type="number"
+                    min={1}
+                    value={studentNomor}
+                    onChange={(e) => setStudentNomor(e.target.value)}
+                    placeholder="Contoh: 1"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-mono"
+                  />
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -1629,94 +1635,9 @@ export const DatabaseGuruMuridView: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: Detail Peminjaman Ruangan Siswa */}
-      {inspectStudentRoom && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 relative animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center">
-                  <Building2 className="w-4 h-4" />
-                </div>
-                <div>
-                  <h4 className="font-bold text-slate-900 text-sm">
-                    Peminjaman Ruangan: {inspectStudentRoom.student.name}
-                  </h4>
-                  <p className="text-[11px] text-slate-500">
-                    Kelas: {inspectStudentRoom.student.classGroup} · NIS: {inspectStudentRoom.student.nis}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setInspectStudentRoom(null)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
 
-            <div className="space-y-3">
-              <div className="p-4 bg-purple-50/80 border border-purple-200/80 rounded-xl space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-purple-700 uppercase tracking-wider">
-                    Ruangan & Agenda Lab
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-purple-200 text-purple-900 text-[10px] font-bold">
-                    Aktif Dipinjam
-                  </span>
-                </div>
-                <p className="text-sm font-bold text-slate-900">
-                  {inspectStudentRoom.roomDetail}
-                </p>
-                <div className="text-xs text-slate-600 pt-2 border-t border-purple-200/60 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span>Siswa Praktikan:</span>
-                    <span className="font-semibold text-slate-800">
-                      {inspectStudentRoom.student.name}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span>Kelas:</span>
-                    <span className="font-semibold text-slate-800">
-                      {inspectStudentRoom.student.classGroup}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span>Gender:</span>
-                    <span className="font-bold text-slate-800 font-mono">
-                      {inspectStudentRoom.student.gender}
-                    </span>
-                  </div>
-                </div>
-              </div>
 
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const st = inspectStudentRoom.student;
-                    setInspectStudentRoom(null);
-                    openEditStudentModal(st);
-                  }}
-                  className="px-3 py-2 text-xs font-bold text-purple-700 hover:bg-purple-50 rounded-xl transition-colors cursor-pointer"
-                >
-                  Ubah Status Pinjaman Ruangan
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInspectStudentRoom(null)}
-                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
-                >
-                  Tutup
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: Import CSV Guru & Murid */}
+      {/* MODAL: Import Murid (Copy-Paste Tabel Excel) */}
       {isImportModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
           <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl border border-slate-200 relative animate-in fade-in zoom-in-95 duration-150 my-8 max-h-[90vh] flex flex-col">
@@ -1724,14 +1645,14 @@ export const DatabaseGuruMuridView: React.FC = () => {
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
-                  <FileUp className="w-5 h-5" />
+                  <FileSpreadsheet className="w-5 h-5" />
                 </div>
                 <div>
                   <h4 className="font-bold text-slate-900 text-base">
-                    Import Data CSV {importTarget === 'guru' ? 'Guru' : 'Murid'}
+                    Import Murid — Kelas {classFilter}
                   </h4>
                   <p className="text-xs text-slate-500">
-                    Tambahkan banyak data sekaligus secara instan ke sistem database
+                    Copy baris tabel dari Microsoft Excel lalu tempel (paste) langsung ke sini
                   </p>
                 </div>
               </div>
@@ -1739,9 +1660,8 @@ export const DatabaseGuruMuridView: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setIsImportModalOpen(false);
-                  setParsedTeachers([]);
-                  setParsedStudents([]);
-                  setImportFileName('');
+                  setExcelPasteText('');
+                  setParsedExcelStudents([]);
                   setImportError('');
                   setImportSuccessMessage('');
                 }}
@@ -1753,131 +1673,80 @@ export const DatabaseGuruMuridView: React.FC = () => {
 
             {/* Modal Body (Scrollable) */}
             <div className="overflow-y-auto py-4 space-y-4 text-xs pr-1 flex-1">
-              {/* Target Switcher */}
-              <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportTarget('guru');
-                    setParsedTeachers([]);
-                    setParsedStudents([]);
-                    setImportFileName('');
-                    setImportError('');
-                  }}
-                  className={`flex-1 py-2 rounded-lg font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                    importTarget === 'guru'
-                      ? 'bg-white text-blue-700 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Users className="w-4 h-4" />
-                  <span>Import Data Guru</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportTarget('murid');
-                    setParsedTeachers([]);
-                    setParsedStudents([]);
-                    setImportFileName('');
-                    setImportError('');
-                  }}
-                  className={`flex-1 py-2 rounded-lg font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                    importTarget === 'murid'
-                      ? 'bg-white text-blue-700 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <GraduationCap className="w-4 h-4" />
-                  <span>Import Data Murid / Siswa</span>
-                </button>
-              </div>
-
-              {/* Template CSV Download & Format Guide */}
-              <div className="p-3.5 bg-blue-50/80 border border-blue-200/80 rounded-xl space-y-2">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <span className="font-bold text-blue-900 text-xs">
-                      Format Kolom File CSV ({importTarget === 'guru' ? 'Guru' : 'Murid'}):
-                    </span>
-                    <p className="text-[11px] text-blue-800 mt-0.5">
-                      {importTarget === 'guru' ? (
-                        <>
-                          Header: <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Nama Lengkap</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Mata Pelajaran</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Catatan Tambahan (opsional)</span>
-                        </>
-                      ) : (
-                        <>
-                          Header: <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Nama Siswa</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">NIS</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Kelas</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Jenis kelamin</span>,{' '}
-                          <span className="font-mono bg-blue-100 px-1 py-0.5 rounded text-blue-900">Status Siswa</span>
-                        </>
-                      )}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={importTarget === 'guru' ? downloadTeacherTemplateCSV : downloadStudentTemplateCSV}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-blue-100 border border-blue-300 text-blue-700 rounded-lg text-xs font-semibold shadow-2xs shrink-0 cursor-pointer transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download Template CSV</span>
-                  </button>
+              {/* Target Class Info + Format Guide */}
+              <div className="p-3.5 bg-blue-50/80 border border-blue-200/80 rounded-xl space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-blue-900 text-xs">
+                    Format Tabel Excel (3 Kolom):
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-blue-200 text-blue-800 text-[11px] font-bold">
+                    <GraduationCap className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Kelas Tujuan: {classFilter}</span>
+                  </span>
                 </div>
-                <div className="text-[10px] text-blue-600/90 italic">
-                  * Didukung pemisah koma (,) maupun titik-koma (;) dari ekspor Excel.
+                <p className="text-[11px] text-blue-800 leading-relaxed">
+                  Urutan kolom dari Excel harus:{' '}
+                  <span className="font-mono bg-blue-100 px-1.5 py-0.5 rounded text-blue-900 font-semibold">Nomor</span>{' '}
+                  <span className="font-mono bg-blue-100 px-1.5 py-0.5 rounded text-blue-900 font-semibold">NIS</span>{' '}
+                  <span className="font-mono bg-blue-100 px-1.5 py-0.5 rounded text-blue-900 font-semibold">Nama</span>.
+                  Pilih data di Excel (boleh dengan atau tanpa baris judul), tekan <strong>Ctrl+C</strong>, lalu tekan <strong>Ctrl+V</strong> pada kotak di bawah.
+                </p>
+                <div className="bg-white border border-blue-200/80 rounded-lg overflow-hidden">
+                  <table className="w-full text-[11px] text-left">
+                    <thead className="bg-slate-100 text-slate-600 font-bold">
+                      <tr>
+                        <th className="px-2.5 py-1 border-r border-slate-200 w-16">Nomor</th>
+                        <th className="px-2.5 py-1 border-r border-slate-200 w-28">NIS</th>
+                        <th className="px-2.5 py-1">Nama</th>
+                      </tr>
+                    </thead>
+                    <tbody className="text-slate-500 divide-y divide-slate-100">
+                      <tr>
+                        <td className="px-2.5 py-1 border-r border-slate-100 font-mono">1</td>
+                        <td className="px-2.5 py-1 border-r border-slate-100 font-mono">242510001</td>
+                        <td className="px-2.5 py-1">Ahmad Fauzi</td>
+                      </tr>
+                      <tr>
+                        <td className="px-2.5 py-1 border-r border-slate-100 font-mono">2</td>
+                        <td className="px-2.5 py-1 border-r border-slate-100 font-mono">242510002</td>
+                        <td className="px-2.5 py-1">Fatimah Azzahra</td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
 
-              {/* File Upload Box */}
+              {/* Paste Box */}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1.5">
-                  Pilih File CSV:
-                </label>
-                <div className="border-2 border-dashed border-slate-300 hover:border-blue-400 bg-slate-50/70 hover:bg-blue-50/30 rounded-xl p-5 text-center transition-colors">
-                  <input
-                    type="file"
-                    accept=".csv"
-                    id="csv-file-input"
-                    className="hidden"
-                    onChange={handleCSVFileUpload}
-                  />
-                  <label htmlFor="csv-file-input" className="cursor-pointer block">
-                    <Upload className="w-8 h-8 text-blue-500 mx-auto mb-2" />
-                    <span className="text-xs font-bold text-blue-600 hover:text-blue-700">
-                      Klik untuk memilih file CSV
-                    </span>
-                    <span className="text-xs text-slate-500"> atau drag and drop ke sini</span>
-                    <p className="text-[11px] text-slate-400 mt-1">
-                      Maksimal ukuran file 5 MB (.csv)
-                    </p>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label htmlFor="excel-paste-input" className="font-semibold text-slate-700">
+                    Tempel (Paste) Data dari Excel di Sini:
                   </label>
-                </div>
-
-                {importFileName && (
-                  <div className="mt-2 flex items-center justify-between p-2.5 bg-slate-100 rounded-lg text-xs font-medium text-slate-700">
-                    <div className="flex items-center gap-2 truncate">
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span className="truncate">{importFileName}</span>
-                    </div>
+                  {excelPasteText && (
                     <button
                       type="button"
                       onClick={() => {
-                        setImportFileName('');
-                        setParsedTeachers([]);
-                        setParsedStudents([]);
+                        setExcelPasteText('');
+                        setParsedExcelStudents([]);
                         setImportError('');
                         setImportSuccessMessage('');
                       }}
-                      className="text-slate-400 hover:text-red-500 p-1 cursor-pointer"
+                      className="text-[11px] font-semibold text-slate-500 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer"
                     >
-                      <X className="w-4 h-4" />
+                      <X className="w-3.5 h-3.5" />
+                      <span>Bersihkan</span>
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
+                <textarea
+                  id="excel-paste-input"
+                  rows={6}
+                  autoFocus
+                  value={excelPasteText}
+                  onChange={(e) => handleExcelPasteChange(e.target.value)}
+                  placeholder={`Tempel data tabel Excel di sini (Ctrl+V)...\nContoh:\n1\t242510001\tAhmad Fauzi\n2\t242510002\tFatimah Azzahra`}
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-mono text-xs text-slate-800 bg-slate-50/60 placeholder:text-slate-400"
+                />
               </div>
 
               {/* Error Alert */}
@@ -1897,109 +1766,40 @@ export const DatabaseGuruMuridView: React.FC = () => {
               )}
 
               {/* Preview Table */}
-              {importTarget === 'guru' && parsedTeachers.length > 0 && (
+              {parsedExcelStudents.length > 0 && (
                 <div className="space-y-2 pt-1">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-slate-800 text-xs flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                      Pratinjau Data Guru ({parsedTeachers.length} Baris Siap Diimpor)
+                      Pratinjau Data Murid ({parsedExcelStudents.length} Siswa Siap Diimpor ke {classFilter})
                     </span>
                   </div>
-                  <div className="border border-slate-200 rounded-xl overflow-hidden max-h-48 overflow-y-auto">
+                  <div className="border border-slate-200 rounded-xl overflow-hidden max-h-52 overflow-y-auto">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-100 text-slate-600 sticky top-0 text-[10px] uppercase font-bold">
                         <tr>
-                          <th className="p-2 w-10 text-center">No</th>
-                          <th className="p-2">Nama Lengkap</th>
-                          <th className="p-2">Mata Pelajaran</th>
-                          <th className="p-2">Catatan</th>
+                          <th className="p-2.5 w-16 text-center">Nomor</th>
+                          <th className="p-2.5 w-32">NIS</th>
+                          <th className="p-2.5">Nama</th>
+                          <th className="p-2.5 w-32">Kelas</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {parsedTeachers.slice(0, 10).map((t, i) => (
+                        {parsedExcelStudents.map((s, i) => (
                           <tr key={i} className="hover:bg-slate-50">
-                            <td className="p-2 text-center text-slate-400">{i + 1}</td>
-                            <td className="p-2 font-semibold text-slate-800">{t.name}</td>
-                            <td className="p-2">
-                              <span
-                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold border ${getSubjectColorBadge(
-                                  t.subject
-                                )}`}
-                              >
-                                {t.subject}
-                              </span>
-                            </td>
-                            <td className="p-2 text-slate-500 truncate max-w-xs">
-                              {t.notes || '-'}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  {parsedTeachers.length > 10 && (
-                    <p className="text-[11px] text-slate-500 text-center italic">
-                      ...dan {parsedTeachers.length - 10} baris data guru lainnya siap diproses.
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {importTarget === 'murid' && parsedStudents.length > 0 && (
-                <div className="space-y-2 pt-1">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-800 text-xs flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                      Pratinjau Data Murid ({parsedStudents.length} Baris Siap Diimpor)
-                    </span>
-                  </div>
-                  <div className="border border-slate-200 rounded-xl overflow-hidden max-h-48 overflow-y-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-100 text-slate-600 sticky top-0 text-[10px] uppercase font-bold">
-                        <tr>
-                          <th className="p-2 w-10 text-center">No</th>
-                          <th className="p-2">Nama Siswa</th>
-                          <th className="p-2">NIS</th>
-                          <th className="p-2">Kelas</th>
-                          <th className="p-2">Jenis Kelamin</th>
-                          <th className="p-2">Status Siswa</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {parsedStudents.slice(0, 10).map((s, i) => (
-                          <tr key={i} className="hover:bg-slate-50">
-                            <td className="p-2 text-center text-slate-400">{i + 1}</td>
-                            <td className="p-2 font-semibold text-slate-800">{s.name}</td>
-                            <td className="p-2 font-mono text-slate-600">{s.nis}</td>
-                            <td className="p-2">
+                            <td className="p-2.5 text-center font-mono text-slate-500">{s.nomor}</td>
+                            <td className="p-2.5 font-mono text-slate-700">{s.nis}</td>
+                            <td className="p-2.5 font-semibold text-slate-800">{s.name}</td>
+                            <td className="p-2.5">
                               <span className="inline-block px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
-                                {s.classGroup}
+                                {classFilter}
                               </span>
-                            </td>
-                            <td className="p-2">
-                              <span
-                                className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
-                                  s.gender === 'L'
-                                    ? 'bg-blue-100 text-blue-700'
-                                    : 'bg-rose-100 text-rose-700'
-                                }`}
-                              >
-                                {s.gender}
-                              </span>
-                            </td>
-                            <td className="p-2 font-medium text-slate-700">
-                              {s.status}
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
-                  {parsedStudents.length > 10 && (
-                    <p className="text-[11px] text-slate-500 text-center italic">
-                      ...dan {parsedStudents.length - 10} baris data murid lainnya siap diproses.
-                    </p>
-                  )}
                 </div>
               )}
             </div>
@@ -2010,9 +1810,8 @@ export const DatabaseGuruMuridView: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setIsImportModalOpen(false);
-                  setParsedTeachers([]);
-                  setParsedStudents([]);
-                  setImportFileName('');
+                  setExcelPasteText('');
+                  setParsedExcelStudents([]);
                   setImportError('');
                   setImportSuccessMessage('');
                 }}
@@ -2022,35 +1821,324 @@ export const DatabaseGuruMuridView: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={
-                  isImporting ||
-                  (importTarget === 'guru'
-                    ? parsedTeachers.length === 0
-                    : parsedStudents.length === 0)
-                }
+                disabled={isImporting || parsedExcelStudents.length === 0 || classFilter === 'all'}
                 onClick={handleExecuteImport}
-                className={`px-5 py-2 font-bold text-white rounded-xl shadow-xs text-xs flex items-center gap-2 cursor-pointer transition-all ${
-                  isImporting ||
-                  (importTarget === 'guru'
-                    ? parsedTeachers.length === 0
-                    : parsedStudents.length === 0)
+                className={`px-5 py-2 font-bold text-white rounded-xl shadow-xs text-xs flex items-center gap-2 transition-all ${
+                  isImporting || parsedExcelStudents.length === 0 || classFilter === 'all'
                     ? 'bg-slate-300 cursor-not-allowed text-slate-500'
-                    : 'bg-blue-600 hover:bg-blue-700 active:scale-95'
+                    : 'bg-blue-600 hover:bg-blue-700 active:scale-95 cursor-pointer'
                 }`}
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span>
                   {isImporting
                     ? 'Sedang Mengimpor...'
-                    : importTarget === 'guru'
-                    ? `Mulai Import (${parsedTeachers.length} Guru)`
-                    : `Mulai Import (${parsedStudents.length} Murid)`}
+                    : `Import ${parsedExcelStudents.length} Murid`}
                 </span>
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* MODAL: Tambah Kelas Baru */}
+      {isAddClassModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 relative animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                  <Plus className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="font-bold text-slate-900 text-sm">Tambah Kelas Baru</h4>
+                  <p className="text-[11px] text-slate-500">
+                    Tambahkan kelas baru ke daftar Data Murid / Siswa
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAddClassModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddClassSubmit} className="space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Nama Kelas <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={newClassName}
+                  onChange={(e) => {
+                    setNewClassName(e.target.value);
+                    setAddClassError('');
+                  }}
+                  placeholder="Contoh: 10 Fatimah atau 12 MIPA 4"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-500 font-semibold text-slate-800"
+                />
+                {addClassError && (
+                  <p className="text-[11px] text-red-600 font-medium mt-1.5 flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{addClassError}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsAddClassModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isAddingClass}
+                  className="px-5 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-xl shadow-xs cursor-pointer"
+                >
+                  {isAddingClass ? 'Menyimpan...' : 'Simpan Kelas'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Edit Nama Kelas */}
+      {isEditClassModalOpen && (() => {
+        const affectedCount = classToEdit
+          ? students.filter(
+              (s) => s.classGroup.trim().toLowerCase() === classToEdit.trim().toLowerCase()
+            ).length
+          : 0;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 relative animate-in fade-in zoom-in-95 duration-150">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center">
+                    <Edit3 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 text-sm">Edit Nama Kelas</h4>
+                    <p className="text-[11px] text-slate-500">
+                      Perbarui nama kelas beserta data siswa di dalamnya
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsEditClassModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleEditClassSubmit} className="space-y-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Pilih Kelas yang Akan Diubah <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    value={classToEdit}
+                    onChange={(e) => {
+                      setClassToEdit(e.target.value);
+                      setEditedClassName(e.target.value);
+                      setEditClassError('');
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 bg-white font-semibold text-slate-800 cursor-pointer"
+                  >
+                    {availableClasses.map((cls) => {
+                      const count = students.filter(
+                        (s) => s.classGroup.trim().toLowerCase() === cls.trim().toLowerCase()
+                      ).length;
+                      return (
+                        <option key={cls} value={cls}>
+                          {cls} ({count} siswa)
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Nama Kelas Baru <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    value={editedClassName}
+                    onChange={(e) => {
+                      setEditedClassName(e.target.value);
+                      setEditClassError('');
+                    }}
+                    placeholder="Contoh: 10 Fatimah atau 12 MIPA 4"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-semibold text-slate-800"
+                  />
+                  {affectedCount > 0 && (
+                    <p className="text-[11px] text-slate-500 mt-1.5">
+                      Sebanyak <strong>{affectedCount} siswa</strong> di kelas ini akan otomatis diperbarui ke nama kelas baru.
+                    </p>
+                  )}
+                  {editClassError && (
+                    <p className="text-[11px] text-red-600 font-medium mt-1.5 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{editClassError}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditClassModalOpen(false)}
+                    disabled={isEditingClass}
+                    className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!classToEdit || isEditingClass}
+                    className="px-5 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl shadow-xs cursor-pointer"
+                  >
+                    {isEditingClass ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: Hapus Kelas & Data Siswa di Dalamnya */}
+      {isDeleteClassModalOpen && (() => {
+        const affectedStudents = classToDelete
+          ? students.filter(
+              (s) => s.classGroup.trim().toLowerCase() === classToDelete.trim().toLowerCase()
+            )
+          : [];
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 relative animate-in fade-in zoom-in-95 duration-150">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-red-100 text-red-600 flex items-center justify-center">
+                    <Trash2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h4 className="font-bold text-slate-900 text-sm">Hapus Kelas</h4>
+                    <p className="text-[11px] text-slate-500">
+                      Menghapus kelas sekaligus seluruh data siswa di dalamnya
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsDeleteClassModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Pilih Kelas yang Akan Dihapus <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    value={classToDelete}
+                    onChange={(e) => setClassToDelete(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-red-500 bg-white font-semibold text-slate-800 cursor-pointer"
+                  >
+                    {availableClasses.map((cls) => {
+                      const count = students.filter(
+                        (s) => s.classGroup.trim().toLowerCase() === cls.trim().toLowerCase()
+                      ).length;
+                      return (
+                        <option key={cls} value={cls}>
+                          {cls} ({count} siswa)
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {classToDelete && (
+                  <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl space-y-2 text-red-800">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-bold">
+                          Peringatan: Hapus Kelas "{classToDelete}"
+                        </p>
+                        <p className="text-[11px] leading-relaxed">
+                          Menghapus kelas ini akan otomatis <strong>menghapus permanen semua data siswa ({affectedStudents.length} anak)</strong> yang terdaftar di kelas <strong>{classToDelete}</strong>. Tindakan ini tidak dapat dibatalkan.
+                        </p>
+                      </div>
+                    </div>
+
+                    {affectedStudents.length > 0 && (
+                      <div className="mt-2 pt-2 border-t border-red-200/80 max-h-32 overflow-y-auto space-y-1">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-red-700">
+                          Daftar Siswa yang Akan Terhapus:
+                        </p>
+                        <ul className="text-[11px] space-y-0.5 text-red-900">
+                          {affectedStudents.map((st, idx) => (
+                            <li key={st.id} className="truncate">
+                              {idx + 1}. {st.name} <span className="text-red-600 font-mono">({st.nis})</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsDeleteClassModalOpen(false)}
+                    disabled={isDeletingClass}
+                    className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmDeleteClass}
+                    disabled={!classToDelete || isDeletingClass}
+                    className="px-4 py-2 font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-xl shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      {isDeletingClass
+                        ? 'Menghapus...'
+                        : affectedStudents.length > 0
+                        ? `Hapus Kelas & ${affectedStudents.length} Siswa`
+                        : 'Hapus Kelas'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

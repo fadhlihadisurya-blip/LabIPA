@@ -234,6 +234,7 @@ export const AjuanAlatView: React.FC = () => {
     },
   ]);
 
+  const [handoverDate, setHandoverDate] = useState('');
   const [returnDueDate, setReturnDueDate] = useState('');
   const [purpose, setPurpose] = useState('');
   const [notes, setNotes] = useState('');
@@ -362,8 +363,8 @@ export const AjuanAlatView: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!borrowerName.trim() || !returnDueDate || !purpose.trim()) {
-      alert('Mohon lengkapi formulir peminjaman alat');
+    if (!borrowerName.trim() || !handoverDate || !returnDueDate || !purpose.trim()) {
+      alert('Mohon lengkapi formulir peminjaman alat (termasuk rencana tanggal serah terima & pengembalian)');
       return;
     }
 
@@ -381,7 +382,7 @@ export const AjuanAlatView: React.FC = () => {
     }
 
     const firstItem = borrowItems[0];
-    const borrowPayload: Omit<BorrowRecord, 'id' | 'borrowDate'> = {
+    const borrowPayload: Omit<BorrowRecord, 'id'> = {
       borrowerName: borrowerName.trim(),
       borrowerType,
       idNumber: idNumber || '-',
@@ -390,6 +391,7 @@ export const AjuanAlatView: React.FC = () => {
       equipmentName: firstItem.equipmentName,
       quantity: firstItem.quantity,
       items: borrowItems,
+      borrowDate: handoverDate,
       returnDueDate,
       status: 'Menunggu Persetujuan',
       purpose: purpose.trim(),
@@ -413,6 +415,8 @@ export const AjuanAlatView: React.FC = () => {
         quantity: 1,
       },
     ]);
+    setHandoverDate('');
+    setReturnDueDate('');
     setPurpose('');
     setNotes('');
     setIsDropdownOpen(false);
@@ -1216,6 +1220,26 @@ export const AjuanAlatView: React.FC = () => {
                     </div>
                   ))}
                 </div>
+              </div>
+
+              <div className="pt-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-semibold text-slate-700">
+                    Rencana Tanggal Serah Terima * <span className="text-[10px] text-slate-400 font-normal">(dd-mm-yyyy)</span>
+                  </label>
+                  {handoverDate && (
+                    <span className="text-[10px] font-mono font-semibold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-100">
+                      {formatDate(handoverDate)}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="date"
+                  required
+                  value={handoverDate}
+                  onChange={(e) => setHandoverDate(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-medium"
+                />
               </div>
 
               <div className="pt-2">

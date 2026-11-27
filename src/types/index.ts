@@ -241,6 +241,7 @@ export interface Teacher {
 
 export interface Student {
   id: string;
+  nomor?: number;
   nis: string;
   nisn?: string;
   name: string;

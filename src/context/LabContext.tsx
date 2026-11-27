@@ -7,6 +7,7 @@ import {
   deleteDoc,
   onSnapshot,
   getDocFromServer,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   signInWithPopup,
@@ -94,7 +95,7 @@ interface LabContextType {
   deleteEquipment: (id: string) => Promise<void>;
 
   borrows: BorrowRecord[];
-  addBorrow: (item: Omit<BorrowRecord, 'id' | 'borrowDate'>) => Promise<void>;
+  addBorrow: (item: Omit<BorrowRecord, 'id'>) => Promise<void>;
   approveBorrow: (id: string) => Promise<void>;
   returnBorrow: (
     id: string,
@@ -135,8 +136,14 @@ interface LabContextType {
 
   students: Student[];
   addStudent: (item: Omit<Student, 'id'>) => Promise<void>;
+  addStudentsBatch: (items: Omit<Student, 'id'>[]) => Promise<number>;
   updateStudent: (id: string, item: Partial<Student>) => Promise<void>;
   deleteStudent: (id: string) => Promise<void>;
+
+  studentClasses: string[];
+  addStudentClass: (className: string) => Promise<boolean>;
+  renameStudentClass: (oldClassName: string, newClassName: string) => Promise<boolean>;
+  deleteStudentClass: (className: string) => Promise<number>;
 
   resetToDefaultData: () => Promise<void>;
   clearCurrentMonthBorrows: () => Promise<void>;
@@ -169,6 +176,21 @@ const DEFAULT_LABORAN: LaboranUser = {
   nipType: 'NIP',
   isLoggedIn: true,
 };
+
+export const DEFAULT_STUDENT_CLASSES: string[] = [
+  '10 Abu Bakar',
+  '10 Umar',
+  '10 Utsman',
+  '10 Ali',
+  '11 MIPA 1',
+  '11 MIPA 2',
+  '11 MIPA 3',
+  '11 IPS',
+  '12 MIPA 1',
+  '12 MIPA 2',
+  '12 MIPA 3',
+  '12 IPS',
+];
 
 export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activeSection, setActiveSection] = useState<LabSection>('dashboard');
@@ -315,6 +337,20 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [teachers, setTeachers] = useState<Teacher[]>(INITIAL_TEACHERS);
   const [students, setStudents] = useState<Student[]>(INITIAL_STUDENTS);
+  const [studentClasses, setStudentClasses] = useState<string[]>(() => {
+    const saved = localStorage.getItem('simlab_student_classes');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch (e) {
+        // ignore
+      }
+    }
+    return DEFAULT_STUDENT_CLASSES;
+  });
 
   // Monitor Auth state
   useEffect(() => {
@@ -567,6 +603,20 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       () => {}
     );
 
+    const unsubStudentClasses = onSnapshot(
+      doc(db, 'settings', 'student_classes'),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data() as { classes?: string[] };
+          if (Array.isArray(data.classes)) {
+            setStudentClasses(data.classes);
+            localStorage.setItem('simlab_student_classes', JSON.stringify(data.classes));
+          }
+        }
+      },
+      () => {}
+    );
+
     return () => {
       unsubChem();
       unsubEq();
@@ -578,6 +628,7 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubSops();
       unsubSupervisor();
       unsubLaboran();
+      unsubStudentClasses();
     };
   }, []);
 
@@ -856,13 +907,13 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Borrow Actions
-  const addBorrow = async (item: Omit<BorrowRecord, 'id' | 'borrowDate'>) => {
+  const addBorrow = async (item: Omit<BorrowRecord, 'id'>) => {
     const id = `br-${Date.now()}`;
     const today = new Date().toISOString().split('T')[0];
     const newBorrow: BorrowRecord = {
       ...item,
       id,
-      borrowDate: formatDate(today),
+      borrowDate: formatDate(item.borrowDate || today),
       returnDueDate: formatDate(item.returnDueDate),
     };
     try {
@@ -1200,7 +1251,7 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addTeacher = async (item: Omit<Teacher, 'id'>) => {
-    const newId = `tch-${Date.now()}`;
+    const newId = `tch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newTeacher: Teacher = { ...item, id: newId };
     setTeachers((prev) => [newTeacher, ...prev]);
     try {
@@ -1231,13 +1282,40 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addStudent = async (item: Omit<Student, 'id'>) => {
-    const newId = `std-${Date.now()}`;
+    const newId = `std-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newStudent: Student = { ...item, id: newId };
     setStudents((prev) => [newStudent, ...prev]);
     try {
       await setDoc(doc(db, 'students', newId), cleanFirestoreData(newStudent));
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `students/${newId}`);
+    }
+  };
+
+  const addStudentsBatch = async (items: Omit<Student, 'id'>[]): Promise<number> => {
+    if (items.length === 0) return 0;
+    const baseTime = Date.now();
+    const newStudents: Student[] = items.map((item, idx) => ({
+      ...item,
+      id: `std-${baseTime}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    }));
+
+    setStudents((prev) => [...newStudents, ...prev]);
+
+    try {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < newStudents.length; i += CHUNK_SIZE) {
+        const chunk = newStudents.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((student) => {
+          batch.set(doc(db, 'students', student.id), cleanFirestoreData(student));
+        });
+        await batch.commit();
+      }
+      return newStudents.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'students/batch');
+      return 0;
     }
   };
 
@@ -1259,6 +1337,132 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `students/${id}`);
     }
+  };
+
+  const addStudentClass = async (className: string): Promise<boolean> => {
+    const trimmed = className.trim();
+    if (!trimmed) return false;
+
+    const alreadyExists = studentClasses.some(
+      (c) => c.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (alreadyExists) return false;
+
+    const updated = [...studentClasses, trimmed];
+    setStudentClasses(updated);
+    localStorage.setItem('simlab_student_classes', JSON.stringify(updated));
+
+    try {
+      await setDoc(doc(db, 'settings', 'student_classes'), { classes: updated });
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'settings/student_classes');
+      return false;
+    }
+  };
+
+  const renameStudentClass = async (
+    oldClassName: string,
+    newClassName: string
+  ): Promise<boolean> => {
+    const oldLower = oldClassName.trim().toLowerCase();
+    const trimmedNew = newClassName.trim();
+    const newLower = trimmedNew.toLowerCase();
+    if (!oldLower || !trimmedNew) return false;
+
+    const duplicateOther = studentClasses.some(
+      (c) => c.trim().toLowerCase() === newLower && c.trim().toLowerCase() !== oldLower
+    );
+    if (duplicateOther) return false;
+
+    let foundInSettings = false;
+    const updatedClasses = studentClasses.map((c) => {
+      if (c.trim().toLowerCase() === oldLower) {
+        foundInSettings = true;
+        return trimmedNew;
+      }
+      return c;
+    });
+    if (!foundInSettings) {
+      updatedClasses.push(trimmedNew);
+    }
+
+    const studentsToUpdate = students.filter(
+      (s) => s.classGroup.trim().toLowerCase() === oldLower
+    );
+
+    setStudentClasses(updatedClasses);
+    localStorage.setItem('simlab_student_classes', JSON.stringify(updatedClasses));
+    setStudents((prev) =>
+      prev.map((s) =>
+        s.classGroup.trim().toLowerCase() === oldLower
+          ? { ...s, classGroup: trimmedNew }
+          : s
+      )
+    );
+
+    try {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < studentsToUpdate.length; i += CHUNK_SIZE) {
+        const chunk = studentsToUpdate.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((student) => {
+          batch.update(doc(db, 'students', student.id), { classGroup: trimmedNew });
+        });
+        if (i + CHUNK_SIZE >= studentsToUpdate.length) {
+          batch.set(doc(db, 'settings', 'student_classes'), { classes: updatedClasses });
+        }
+        await batch.commit();
+      }
+      if (studentsToUpdate.length === 0) {
+        await setDoc(doc(db, 'settings', 'student_classes'), { classes: updatedClasses });
+      }
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `students/class/${oldClassName}`);
+      return false;
+    }
+  };
+
+  const deleteStudentClass = async (className: string): Promise<number> => {
+    const targetLower = className.trim().toLowerCase();
+    if (!targetLower) return 0;
+
+    const studentsToDelete = students.filter(
+      (s) => s.classGroup.trim().toLowerCase() === targetLower
+    );
+
+    const updatedClasses = studentClasses.filter(
+      (c) => c.trim().toLowerCase() !== targetLower
+    );
+
+    setStudents((prev) =>
+      prev.filter((s) => s.classGroup.trim().toLowerCase() !== targetLower)
+    );
+    setStudentClasses(updatedClasses);
+    localStorage.setItem('simlab_student_classes', JSON.stringify(updatedClasses));
+
+    try {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < studentsToDelete.length; i += CHUNK_SIZE) {
+        const chunk = studentsToDelete.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((student) => {
+          batch.delete(doc(db, 'students', student.id));
+        });
+        if (i + CHUNK_SIZE >= studentsToDelete.length) {
+          batch.set(doc(db, 'settings', 'student_classes'), { classes: updatedClasses });
+        }
+        await batch.commit();
+      }
+      if (studentsToDelete.length === 0) {
+        await setDoc(doc(db, 'settings', 'student_classes'), { classes: updatedClasses });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `students/class/${className}`);
+    }
+
+    return studentsToDelete.length;
   };
 
   const addSop = async (item: Omit<SOPItem, 'id'>) => {
@@ -1386,8 +1590,13 @@ export const LabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteTeacher,
         students,
         addStudent,
+        addStudentsBatch,
         updateStudent,
         deleteStudent,
+        studentClasses,
+        addStudentClass,
+        renameStudentClass,
+        deleteStudentClass,
         resetToDefaultData,
         clearCurrentMonthBorrows,
         telegramConfig,
